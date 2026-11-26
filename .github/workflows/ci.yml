@@ -1,0 +1,33 @@
+name: Validate Template
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Bootstrap and validate workspace
+        run: |
+          python scripts/bootstrap
+          python scripts/bootstrap --check
+
+      - name: Smoke test repo CLI and starter template
+        run: |
+          python scripts/repos templates
+          python scripts/repos create demo-service --group backend -d "CI smoke test service"
+          python scripts/repos list
+          python scripts/repos status

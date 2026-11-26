@@ -1,0 +1,478 @@
+#!/usr/bin/env python3
+"""Zero-dependency CLI to manage child repositories in this workspace hub."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+MANIFEST_PATH = ROOT_DIR / "repos.json"
+TEMPLATES_ROOT = ROOT_DIR / "templates"
+
+
+def load_manifest() -> dict[str, Any]:
+    if not MANIFEST_PATH.exists():
+        sys.exit(f"Error: Manifest not found at {MANIFEST_PATH}")
+    with MANIFEST_PATH.open("r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_manifest(data: dict[str, Any]) -> None:
+    with MANIFEST_PATH.open("w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+
+
+def get_repos_dir(manifest: dict[str, Any]) -> Path:
+    rel = manifest.get("workspace", {}).get("repos_dir", "repos")
+    return ROOT_DIR / rel
+
+
+def repo_checkout_path(manifest: dict[str, Any], entry: dict[str, Any]) -> Path:
+    repos_dir = get_repos_dir(manifest)
+    rel_path = entry.get("path") or entry["name"]
+    return repos_dir / rel_path
+
+
+def filter_repos(
+    repos: list[dict[str, Any]],
+    names: list[str] | None = None,
+    group: str | None = None,
+) -> list[dict[str, Any]]:
+    selected = repos
+    if group:
+        selected = [r for r in selected if group in r.get("groups", [])]
+    if names:
+        wanted = set(names)
+        found = {r["name"] for r in selected}
+        missing = wanted - found
+        if missing:
+            sys.exit(f"Error: Unknown repo(s) in manifest: {', '.join(sorted(missing))}")
+        selected = [r for r in selected if r["name"] in wanted]
+    return selected
+
+
+def run_git(cwd: Path, args: list[str], capture: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        text=True,
+        capture_output=capture,
+        check=False,
+    )
+
+
+def inspect_repo(path: Path) -> dict[str, str]:
+    if not path.exists():
+        return {"state": "missing", "branch": "-", "sync": "-"}
+    if not (path / ".git").exists():
+        return {"state": "not-git", "branch": "-", "sync": "-"}
+
+    branch_res = run_git(path, ["symbolic-ref", "--short", "HEAD"])
+    if branch_res.returncode == 0:
+        branch = branch_res.stdout.strip()
+    else:
+        rev_res = run_git(path, ["rev-parse", "--short", "HEAD"])
+        branch = f"detached@{rev_res.stdout.strip()}" if rev_res.returncode == 0 else "unborn"
+
+    status_res = run_git(path, ["status", "--porcelain"])
+    lines = [ln for ln in status_res.stdout.splitlines() if ln.strip()]
+    state = "dirty" if lines else "clean"
+
+    sync = "-"
+    ab_res = run_git(path, ["rev-list", "--left-right", "--count", "@{upstream}...HEAD"])
+    if ab_res.returncode == 0:
+        parts = ab_res.stdout.strip().split()
+        if len(parts) == 2:
+            behind, ahead = int(parts[0]), int(parts[1])
+            if ahead == 0 and behind == 0:
+                sync = "synced"
+            else:
+                tokens = []
+                if ahead:
+                    tokens.append(f"+{ahead}")
+                if behind:
+                    tokens.append(f"-{behind}")
+                sync = " ".join(tokens)
+
+    return {"state": state, "branch": branch, "sync": sync}
+
+
+def print_table(headers: list[str], rows: list[list[str]]) -> None:
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    print(fmt.format(*headers))
+    print("  ".join("-" * w for w in widths))
+    for row in rows:
+        print(fmt.format(*row))
+
+
+def cmd_list(args: argparse.Namespace) -> None:
+    manifest = load_manifest()
+    repos = filter_repos(manifest.get("repos", []), group=args.group)
+    if args.json:
+        print(json.dumps(repos, indent=2))
+        return
+    if not repos:
+        print("No repositories registered in repos.json yet.")
+        print("Add an existing repo:  ./scripts/repos add <name> <git-url> --clone")
+        print("Create a new project:  ./scripts/repos create <name>")
+        return
+
+    rows = []
+    for r in repos:
+        cpath = repo_checkout_path(manifest, r)
+        rel = str(cpath.relative_to(ROOT_DIR))
+        cloned = "yes" if (cpath / ".git").exists() else "no"
+        groups = ",".join(r.get("groups", [])) or "-"
+        rows.append([r["name"], cloned, r.get("branch", "main"), groups, rel, r.get("url", "-")])
+    print_table(["NAME", "CLONED", "DEFAULT_BR", "GROUPS", "PATH", "URL"], rows)
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    manifest = load_manifest()
+    repos = filter_repos(manifest.get("repos", []), names=args.names, group=args.group)
+    if not repos:
+        print("No matching repositories registered in repos.json.")
+        return
+
+    rows = []
+    for r in repos:
+        cpath = repo_checkout_path(manifest, r)
+        info = inspect_repo(cpath)
+        rel = str(cpath.relative_to(ROOT_DIR))
+        groups = ",".join(r.get("groups", [])) or "-"
+        rows.append([r["name"], info["state"], info["branch"], info["sync"], groups, rel])
+    print_table(["NAME", "STATE", "BRANCH", "UPSTREAM", "GROUPS", "PATH"], rows)
+
+
+def cmd_sync(args: argparse.Namespace) -> None:
+    manifest = load_manifest()
+    repos = filter_repos(manifest.get("repos", []), names=args.names, group=args.group)
+    if not repos:
+        print("No matching repositories to sync.")
+        return
+
+    for r in repos:
+        cpath = repo_checkout_path(manifest, r)
+        name = r["name"]
+        url = r.get("url", "").strip()
+        branch = r.get("branch", "main")
+        if (cpath / ".git").exists():
+            print(f"[skip] {name} already cloned at {cpath.relative_to(ROOT_DIR)}")
+            continue
+        if not url or url == "local":
+            print(f"[skip] {name} has no remote Git URL (local-only entry)")
+            continue
+        cpath.parent.mkdir(parents=True, exist_ok=True)
+        print(f"[clone] {name} ({url}) -> {cpath.relative_to(ROOT_DIR)}")
+        cmd = ["git", "clone", "--branch", branch, url, str(cpath)]
+        res = subprocess.run(cmd, check=False)
+        if res.returncode != 0:
+            print(f"[warn] Clone with --branch {branch} failed; retrying default HEAD...")
+            res2 = subprocess.run(["git", "clone", url, str(cpath)], check=False)
+            if res2.returncode != 0:
+                sys.exit(f"Error: Failed to clone {name}")
+
+
+def cmd_pull(args: argparse.Namespace) -> None:
+    manifest = load_manifest()
+    repos = filter_repos(manifest.get("repos", []), names=args.names, group=args.group)
+    if not repos:
+        print("No matching repositories to pull.")
+        return
+
+    for r in repos:
+        cpath = repo_checkout_path(manifest, r)
+        name = r["name"]
+        info = inspect_repo(cpath)
+        if info["state"] == "missing":
+            print(f"[skip] {name} is not cloned locally (run `./scripts/repos sync {name}`)")
+            continue
+        if info["state"] != "clean":
+            print(f"[skip] {name} is {info['state']}; refusing to pull over uncommitted changes")
+            continue
+        if r.get("url", "").strip() in ("", "local"):
+            remote_check = run_git(cpath, ["remote"])
+            if not remote_check.stdout.strip():
+                print(f"[skip] {name} has no configured remote")
+                continue
+        print(f"[pull] {name} ({info['branch']})")
+        subprocess.run(["git", "-C", str(cpath), "pull", "--ff-only"], check=False)
+
+
+def cmd_add(args: argparse.Namespace) -> None:
+    manifest = load_manifest()
+    repos: list[dict[str, Any]] = manifest.setdefault("repos", [])
+    existing = next((r for r in repos if r["name"] == args.name), None)
+
+    groups = [g.strip() for g in (args.group or []) if g.strip()]
+    entry: dict[str, Any] = {
+        "name": args.name,
+        "url": args.url,
+        "branch": args.branch,
+    }
+    if args.path and args.path != args.name:
+        entry["path"] = args.path
+    if groups:
+        entry["groups"] = groups
+    if args.description:
+        entry["description"] = args.description
+
+    if existing:
+        existing.update(entry)
+        print(f"[update] Updated '{args.name}' in repos.json")
+    else:
+        repos.append(entry)
+        print(f"[add] Registered '{args.name}' in repos.json")
+
+    save_manifest(manifest)
+
+    if args.clone:
+        sync_ns = argparse.Namespace(names=[args.name], group=None)
+        cmd_sync(sync_ns)
+
+
+def cmd_remove(args: argparse.Namespace) -> None:
+    manifest = load_manifest()
+    repos: list[dict[str, Any]] = manifest.get("repos", [])
+    entry = next((r for r in repos if r["name"] == args.name), None)
+    if not entry:
+        sys.exit(f"Error: Repo '{args.name}' is not registered in repos.json")
+
+    manifest["repos"] = [r for r in repos if r["name"] != args.name]
+    save_manifest(manifest)
+    print(f"[remove] Unregistered '{args.name}' from repos.json")
+
+    cpath = repo_checkout_path(manifest, entry)
+    if args.delete_files and cpath.exists():
+        shutil.rmtree(cpath)
+        print(f"[deleted] Removed local directory {cpath.relative_to(ROOT_DIR)}")
+    elif cpath.exists():
+        print(f"[note] Local checkout kept at {cpath.relative_to(ROOT_DIR)} (pass --delete-files to remove)")
+
+
+def cmd_templates(_args: argparse.Namespace) -> None:
+    if not TEMPLATES_ROOT.exists():
+        print("No templates directory found.")
+        return
+    dirs = sorted(p for p in TEMPLATES_ROOT.iterdir() if p.is_dir())
+    if not dirs:
+        print("No project templates found under templates/.")
+        return
+    rows = []
+    for d in dirs:
+        files_count = sum(1 for x in d.rglob("*") if x.is_file())
+        rows.append([d.name, f"templates/{d.name}", str(files_count)])
+    print_table(["TEMPLATE", "PATH", "FILES"], rows)
+
+
+def ensure_skills_link(project_dir: Path) -> None:
+    skills_dir = project_dir / ".agents" / "skills"
+    if not skills_dir.exists():
+        return
+    claude_dir = project_dir / ".claude"
+    claude_dir.mkdir(parents=True, exist_ok=True)
+    link_path = claude_dir / "skills"
+    target = Path("..") / ".agents" / "skills"
+    if link_path.exists() or link_path.is_symlink():
+        if link_path.is_symlink() or link_path.is_file():
+            link_path.unlink()
+        else:
+            shutil.rmtree(link_path)
+    try:
+        os.symlink(target, link_path)
+    except OSError:
+        shutil.copytree(skills_dir, link_path)
+
+
+def render_template(src: Path, dst: Path, replacements: dict[str, str]) -> None:
+    for item in src.rglob("*"):
+        rel = item.relative_to(src)
+        target = dst / rel
+        if item.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            content = item.read_text(encoding="utf-8")
+            for key, val in replacements.items():
+                content = content.replace(key, val)
+            target.write_text(content, encoding="utf-8")
+        except UnicodeDecodeError:
+            shutil.copy2(item, target)
+
+
+def cmd_create(args: argparse.Namespace) -> None:
+    template_dir = TEMPLATES_ROOT / args.template
+    if not template_dir.exists():
+        available = ", ".join(sorted(p.name for p in TEMPLATES_ROOT.iterdir() if p.is_dir()))
+        sys.exit(
+            f"Error: Template '{args.template}' not found under templates/. "
+            f"Available: {available or 'none'}"
+        )
+
+    manifest = load_manifest()
+    if args.dest:
+        target_dir = Path(args.dest).expanduser().resolve()
+        register = False
+    else:
+        rel_path = args.path or args.name
+        target_dir = get_repos_dir(manifest) / rel_path
+        register = not args.no_register
+
+    if target_dir.exists() and any(target_dir.iterdir()):
+        sys.exit(f"Error: Target directory already exists and is not empty: {target_dir}")
+
+    description = args.description or f"{args.name} project"
+    render_template(
+        template_dir,
+        target_dir,
+        {
+            "{{PROJECT_NAME}}": args.name,
+            "{{PROJECT_DESCRIPTION}}": description,
+        },
+    )
+    ensure_skills_link(target_dir)
+
+    subprocess.run(["git", "init", "-b", args.branch], cwd=str(target_dir), check=True)
+    if args.remote:
+        subprocess.run(["git", "remote", "add", "origin", args.remote], cwd=str(target_dir), check=True)
+
+    if register:
+        repos: list[dict[str, Any]] = manifest.setdefault("repos", [])
+        if not any(r["name"] == args.name for r in repos):
+            entry: dict[str, Any] = {
+                "name": args.name,
+                "url": args.remote or "local",
+                "branch": args.branch,
+                "description": description,
+            }
+            if args.path and args.path != args.name:
+                entry["path"] = args.path
+            groups = [g.strip() for g in (args.group or []) if g.strip()]
+            if groups:
+                entry["groups"] = groups
+            repos.append(entry)
+            save_manifest(manifest)
+            print(f"[manifest] Registered '{args.name}' in repos.json")
+
+    try:
+        shown = target_dir.relative_to(ROOT_DIR)
+    except ValueError:
+        shown = target_dir
+    print(f"[created] Scaffolded '{args.name}' from template '{args.template}' at {shown}")
+
+
+def cmd_exec(args: argparse.Namespace) -> None:
+    cmd = list(args.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        sys.exit("Error: Provide a command after `--`, e.g. `./scripts/repos exec -- git status -s`")
+
+    manifest = load_manifest()
+    repos = filter_repos(manifest.get("repos", []), group=args.group)
+    for r in repos:
+        cpath = repo_checkout_path(manifest, r)
+        if not cpath.exists():
+            continue
+        print(f"==> {r['name']} ({cpath.relative_to(ROOT_DIR)})")
+        subprocess.run(cmd, cwd=str(cpath), check=False)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="repos",
+        description="Manage child repositories in this multi-agent workspace hub.",
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_list = sub.add_parser("list", help="List repositories registered in repos.json")
+    p_list.add_argument("-g", "--group", help="Filter by group name")
+    p_list.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_list.set_defaults(func=cmd_list)
+
+    p_status = sub.add_parser("status", help="Show Git branch and dirty/sync status across repos")
+    p_status.add_argument("names", nargs="*", help="Optional specific repo names")
+    p_status.add_argument("-g", "--group", help="Filter by group name")
+    p_status.set_defaults(func=cmd_status)
+
+    p_sync = sub.add_parser("sync", help="Clone missing repositories declared in repos.json")
+    p_sync.add_argument("names", nargs="*", help="Optional specific repo names")
+    p_sync.add_argument("-g", "--group", help="Filter by group name")
+    p_sync.set_defaults(func=cmd_sync)
+
+    p_pull = sub.add_parser("pull", help="Fast-forward pull clean checked-out repositories")
+    p_pull.add_argument("names", nargs="*", help="Optional specific repo names")
+    p_pull.add_argument("-g", "--group", help="Filter by group name")
+    p_pull.set_defaults(func=cmd_pull)
+
+    p_add = sub.add_parser("add", help="Register an existing Git repository in repos.json")
+    p_add.add_argument("name", help="Short identifier for the repository")
+    p_add.add_argument("url", help="Remote Git clone URL (SSH or HTTPS)")
+    p_add.add_argument("--path", help="Custom relative directory inside repos/ (defaults to name)")
+    p_add.add_argument("-b", "--branch", default="main", help="Default branch (default: main)")
+    p_add.add_argument("-g", "--group", action="append", help="Assign group tag (repeatable)")
+    p_add.add_argument("-d", "--description", help="Short project summary")
+    p_add.add_argument("--clone", action="store_true", help="Clone immediately after registering")
+    p_add.set_defaults(func=cmd_add)
+
+    p_remove = sub.add_parser("remove", help="Unregister a repository from repos.json")
+    p_remove.add_argument("name", help="Repository identifier to remove")
+    p_remove.add_argument(
+        "--delete-files",
+        action="store_true",
+        help="Also delete the local checkout directory under repos/",
+    )
+    p_remove.set_defaults(func=cmd_remove)
+
+    p_templates = sub.add_parser("templates", help="List available starter templates in templates/")
+    p_templates.set_defaults(func=cmd_templates)
+
+    p_create = sub.add_parser(
+        "create",
+        help="Scaffold a brand-new multi-agent project from templates/<template>/",
+    )
+    p_create.add_argument("name", help="New project/repository name")
+    p_create.add_argument(
+        "-t",
+        "--template",
+        default="project",
+        help="Starter template folder under templates/ (default: project)",
+    )
+    p_create.add_argument("--path", help="Custom relative directory inside repos/ (defaults to name)")
+    p_create.add_argument("--dest", help="Create standalone outside repos/ at this path (skips manifest)")
+    p_create.add_argument("-b", "--branch", default="main", help="Initial Git branch (default: main)")
+    p_create.add_argument("-g", "--group", action="append", help="Assign group tag (repeatable)")
+    p_create.add_argument("-d", "--description", help="Short project summary")
+    p_create.add_argument("--remote", help="Optional remote origin URL to configure")
+    p_create.add_argument("--no-register", action="store_true", help="Do not add to repos.json")
+    p_create.set_defaults(func=cmd_create)
+
+    p_exec = sub.add_parser("exec", help="Execute a shell command in every checked-out repository")
+    p_exec.add_argument("-g", "--group", help="Filter by group name")
+    p_exec.add_argument("command", nargs=argparse.REMAINDER, help="Command after `--`")
+    p_exec.set_defaults(func=cmd_exec)
+
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

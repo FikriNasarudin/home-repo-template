@@ -1,0 +1,42 @@
+# =============================================================================
+# Child Repositories (managed via repos.json + ./scripts/repos)
+# =============================================================================
+repos/*
+!repos/.gitkeep
+
+# =============================================================================
+# Local / Personal Agent Overrides & Scratch State
+# =============================================================================
+# Claude Code local overrides
+CLAUDE.local.md
+.claude/settings.local.json
+.claude/worktrees/
+
+# Codex & Antigravity local overrides
+AGENTS.local.md
+GEMINI.local.md
+.codex/*.local.*
+.gemini/
+
+# =============================================================================
+# Secrets & Environment
+# =============================================================================
+.env
+.env.*
+!.env.example
+
+# =============================================================================
+# OS, Editor & Runtime Artifacts
+# =============================================================================
+.DS_Store
+Thumbs.db
+*.swp
+*~
+__pycache__/
+*.py[cod]
+.venv/
+node_modules/
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json

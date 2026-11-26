@@ -1,0 +1,22 @@
+# Personal / local agent overrides
+CLAUDE.local.md
+AGENTS.local.md
+GEMINI.local.md
+.claude/settings.local.json
+.claude/worktrees/
+.codex/*.local.*
+.gemini/
+
+# Secrets & environment
+.env
+.env.*
+!.env.example
+
+# Common build/runtime artifacts
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+node_modules/
+dist/
+build/

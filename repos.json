@@ -1,0 +1,15 @@
+{
+  "$schema": "./docs/reference/repos.schema.json",
+  "workspace": {
+    "name": "home-repo-template",
+    "description": "Home Repo for managing projects across Claude Code, Codex, and Antigravity",
+    "repos_dir": "repos"
+  },
+  "groups": {
+    "core": "Core shared libraries and domain packages",
+    "backend": "Backend APIs, workers, and services",
+    "frontend": "Web, mobile, and client applications",
+    "infra": "Infrastructure, IaC, and platform tooling"
+  },
+  "repos": []
+}

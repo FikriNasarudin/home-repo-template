@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Bootstrap workspace symlinks, validate multi-agent setup, or initialize template metadata."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+MANIFEST_PATH = ROOT_DIR / "repos.json"
+README_PATH = ROOT_DIR / "README.md"
+
+
+def repair_links() -> None:
+    skills_dir = ROOT_DIR / ".agents" / "skills"
+    skills_dir.mkdir(parents=True, exist_ok=True)
+
+    claude_dir = ROOT_DIR / ".claude"
+    claude_dir.mkdir(parents=True, exist_ok=True)
+    claude_link = claude_dir / "skills"
+    target = Path("..") / ".agents" / "skills"
+
+    if claude_link.is_symlink():
+        if Path(os.readlink(claude_link)) == target:
+            print("[ok] .claude/skills -> ../.agents/skills")
+            return
+        claude_link.unlink()
+    elif claude_link.exists():
+        if claude_link.is_dir():
+            shutil.rmtree(claude_link)
+        else:
+            claude_link.unlink()
+
+    try:
+        os.symlink(target, claude_link)
+        print("[fixed] Linked .claude/skills -> ../.agents/skills")
+    except OSError:
+        shutil.copytree(skills_dir, claude_link)
+        print("[copied] Symlinks unavailable; copied .agents/skills -> .claude/skills")
+
+
+def parse_groups_arg(raw_groups: str) -> dict[str, str]:
+    groups: dict[str, str] = {}
+    for item in raw_groups.split(","):
+        token = item.strip()
+        if not token:
+            continue
+        if ":" in token:
+            k, v = token.split(":", 1)
+            groups[k.strip()] = v.strip()
+        else:
+            groups[token] = f"{token.capitalize()} repositories"
+    return groups
+
+
+def prompt_interactive(manifest: dict[str, Any]) -> tuple[str | None, str | None, dict[str, str] | None]:
+    ws = manifest.get("workspace", {})
+    cur_name = ws.get("name", ROOT_DIR.name)
+    cur_desc = ws.get("description", "Home Repo for managing projects and AI agents")
+    cur_groups = ",".join(manifest.get("groups", {}).keys()) or "core,backend,frontend,infra"
+
+    print("=== Home Repo Interactive Setup ===")
+    print("Press Enter to keep the default value shown in [brackets].\n")
+    try:
+        name = input(f"Workspace name [{cur_name}]: ").strip() or cur_name
+        desc = input(f"Description [{cur_desc}]: ").strip() or cur_desc
+        raw_groups = input(f"Repository groups (comma-separated) [{cur_groups}]: ").strip()
+    except EOFError:
+        return None, None, None
+
+    groups: dict[str, str] | None = None
+    if raw_groups:
+        existing_groups = manifest.get("groups", {})
+        parsed = parse_groups_arg(raw_groups)
+        groups = {k: existing_groups.get(k, v) for k, v in parsed.items()}
+
+    return name, desc, groups
+
+
+def apply_template_customization(
+    name: str | None,
+    description: str | None,
+    groups: dict[str, str] | None,
+) -> None:
+    if not name and not description and groups is None:
+        return
+
+    with MANIFEST_PATH.open("r", encoding="utf-8") as f:
+        manifest = json.load(f)
+
+    ws = manifest.setdefault("workspace", {})
+    if name:
+        ws["name"] = name
+    if description:
+        ws["description"] = description
+    if groups is not None:
+        manifest["groups"] = groups
+
+    with MANIFEST_PATH.open("w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
+        f.write("\n")
+    print(f"[updated] Customized workspace metadata in repos.json (name={ws.get('name')})")
+
+    if name and README_PATH.exists():
+        text = README_PATH.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        if lines and lines[0].startswith("# "):
+            lines[0] = f"# {name}"
+            README_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            print(f"[updated] Set README.md heading to '# {name}'")
+
+
+def check_setup() -> int:
+    errors: list[str] = []
+
+    for required in ("AGENTS.md", "CLAUDE.md", "repos.json", "LICENSE"):
+        if not (ROOT_DIR / required).exists():
+            errors.append(f"Missing {required}")
+
+    claude_md = ROOT_DIR / "CLAUDE.md"
+    if claude_md.exists() and "@AGENTS.md" not in claude_md.read_text(encoding="utf-8"):
+        errors.append("CLAUDE.md does not import @AGENTS.md")
+
+    try:
+        data = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        repos_dir = ROOT_DIR / data.get("workspace", {}).get("repos_dir", "repos")
+        if not repos_dir.exists():
+            errors.append(f"Repos directory missing: {repos_dir}")
+    except Exception as exc:
+        errors.append(f"Invalid repos.json: {exc}")
+
+    skills_root = ROOT_DIR / ".agents" / "skills"
+    if not skills_root.exists():
+        errors.append("Missing .agents/skills directory")
+    else:
+        for skill_md in sorted(skills_root.glob("*/SKILL.md")):
+            folder_name = skill_md.parent.name
+            content = skill_md.read_text(encoding="utf-8")
+            m_name = re.search(r"^name:\s*(.+)$", content, re.MULTILINE)
+            m_desc = re.search(r"^description:\s*(.+)$", content, re.MULTILINE)
+            if not content.startswith("---"):
+                errors.append(f"{skill_md.relative_to(ROOT_DIR)} missing YAML frontmatter")
+            elif not m_name or m_name.group(1).strip() != folder_name:
+                errors.append(
+                    f"{skill_md.relative_to(ROOT_DIR)} frontmatter name must match '{folder_name}'"
+                )
+            elif not m_desc:
+                errors.append(f"{skill_md.relative_to(ROOT_DIR)} missing frontmatter description")
+
+    claude_skills = ROOT_DIR / ".claude" / "skills"
+    if not claude_skills.exists():
+        errors.append(".claude/skills is missing or broken (run `./scripts/bootstrap`)")
+
+    templates_root = ROOT_DIR / "templates"
+    if not (templates_root / "project").exists():
+        errors.append("Default child project starter missing at templates/project")
+
+    if errors:
+        for err in errors:
+            print(f"[FAIL] {err}", file=sys.stderr)
+        return 1
+
+    skill_count = len(list(skills_root.glob("*/SKILL.md")))
+    tmpl_count = len([p for p in templates_root.iterdir() if p.is_dir()]) if templates_root.exists() else 0
+    print(
+        f"[PASS] Workspace valid: AGENTS.md + CLAUDE.md + repos.json + "
+        f"{skill_count} shared skills + {tmpl_count} starter template(s)."
+    )
+    return 0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Bootstrap multi-agent links or customize a workspace cloned from this template."
+    )
+    parser.add_argument(
+        "--init",
+        action="store_true",
+        help="Run interactive setup wizard to customize workspace name, description, and groups",
+    )
+    parser.add_argument("--name", help="Set workspace name in repos.json and README.md")
+    parser.add_argument("--description", help="Set workspace description in repos.json")
+    parser.add_argument(
+        "--groups",
+        help="Comma-separated repo groups (e.g. 'core,api,web,mobile' or 'api:Backend APIs,web:Web apps')",
+    )
+    parser.add_argument("--check", action="store_true", help="Validate workspace setup only")
+    args = parser.parse_args()
+
+    if args.check:
+        sys.exit(check_setup())
+
+    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    repos_dir = ROOT_DIR / manifest.get("workspace", {}).get("repos_dir", "repos")
+    repos_dir.mkdir(parents=True, exist_ok=True)
+
+    repair_links()
+
+    name = args.name
+    description = args.description
+    groups = parse_groups_arg(args.groups) if args.groups else None
+
+    if args.init:
+        i_name, i_desc, i_groups = prompt_interactive(manifest)
+        name = name or i_name
+        description = description or i_desc
+        groups = groups if groups is not None else i_groups
+
+    apply_template_customization(name, description, groups)
+    sys.exit(check_setup())
+
+
+if __name__ == "__main__":
+    main()
